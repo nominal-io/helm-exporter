@@ -1,0 +1,115 @@
+name: publish
+
+on:
+  push:
+    branches:
+      - master
+    tags:
+      - "[0-9]*.[0-9]*.[0-9]*"
+  pull_request:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  GOV_REGION: us-gov-west-1
+  GOV_ROLE: arn:aws-us-gov:iam::056251601712:role/iam_role_ghactions
+  GOV_ECR_REGISTRY: 056251601712.dkr.ecr.us-gov-west-1.amazonaws.com
+  IMAGE_NAME: helm-exporter
+  CHART_DIR: helm
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          audience: sts.us-gov-west-1.amazonaws.com
+          role-to-assume: ${{ env.GOV_ROLE }}
+          aws-region: ${{ env.GOV_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+        with:
+          mask-password: true
+
+      - name: Extract version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/}"
+            echo "version=${VERSION}" >> $GITHUB_OUTPUT
+            echo "is_release=true" >> $GITHUB_OUTPUT
+          else
+            TIMESTAMP=$(date +%Y%m%d%H%M%S)
+            SHORT_SHA="${GITHUB_SHA::8}"
+            VERSION="0.0.0-dev.${TIMESTAMP}.${SHORT_SHA}"
+            echo "version=${VERSION}" >> $GITHUB_OUTPUT
+            echo "is_release=false" >> $GITHUB_OUTPUT
+          fi
+          echo "Building version: ${VERSION}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: |
+            ${{ env.GOV_ECR_REGISTRY }}/containers/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}
+          platforms: linux/amd64
+
+      - name: Install Helm
+        uses: Azure/setup-helm@v4.1.0
+        with:
+          version: v3.14.2
+
+      - name: Package Helm chart
+        shell: bash
+        working-directory: ./${{ env.CHART_DIR }}
+        run: |
+          helm package . \
+            --version ${{ steps.version.outputs.version }} \
+            --app-version ${{ steps.version.outputs.version }}
+
+      - name: Push Helm chart to ECR
+        if: github.event_name != 'pull_request'
+        shell: bash
+        working-directory: ./${{ env.CHART_DIR }}
+        run: |
+          CHART_PACKAGE="${{ env.IMAGE_NAME }}-${{ steps.version.outputs.version }}.tgz"
+          helm push "${CHART_PACKAGE}" oci://${{ env.GOV_ECR_REGISTRY }}/chart
+          echo "Helm chart pushed: ${{ env.GOV_ECR_REGISTRY }}/chart/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}"
+
+      - name: Summary
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            echo "## Build Verified" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "Docker image and Helm chart built successfully (not published)." >> $GITHUB_STEP_SUMMARY
+            echo "- Version: \`${{ steps.version.outputs.version }}\`" >> $GITHUB_STEP_SUMMARY
+          else
+            if [[ "${{ steps.version.outputs.is_release }}" == "true" ]]; then
+              echo "## Release Published" >> $GITHUB_STEP_SUMMARY
+            else
+              echo "## Dev Build Published" >> $GITHUB_STEP_SUMMARY
+            fi
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### Docker Image" >> $GITHUB_STEP_SUMMARY
+            echo "- \`${{ env.GOV_ECR_REGISTRY }}/containers/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}\`" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### Helm Chart" >> $GITHUB_STEP_SUMMARY
+            echo "- \`oci://${{ env.GOV_ECR_REGISTRY }}/chart/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}\`" >> $GITHUB_STEP_SUMMARY
+          fi
